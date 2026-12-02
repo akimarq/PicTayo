@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BoothControls } from "@/components/BoothControls";
+import { CutoutTuning } from "@/components/CutoutTuning";
 import { StripPreview } from "@/components/StripPreview";
 import { getBackground } from "@/lib/backgrounds";
 import {
@@ -19,6 +20,7 @@ import {
 import { drawMirroredCover } from "@/lib/capture/crop";
 import { useCaptureLoop } from "@/lib/capture/useCaptureLoop";
 import { useWebcam } from "@/lib/capture/useWebcam";
+import { DEFAULT_CUTOUT_PARAMS, type CutoutParams } from "@/lib/cutout/cutoutParams";
 import {
   drawSingleComposite,
   ensureBackdropImage,
@@ -42,9 +44,17 @@ export function SoloBooth() {
   const [backgroundId, setBackgroundId] = useState(defaultBackgroundId);
   const [frameId, setFrameId] = useState(defaultFrameId);
   const [mirror, setMirror] = useState(true);
+  const [cutoutParams, setCutoutParams] = useState<CutoutParams>(
+    DEFAULT_CUTOUT_PARAMS,
+  );
 
-  const settingsRef = useRef({ backgroundId, mirror, segStatus });
-  settingsRef.current = { backgroundId, mirror, segStatus };
+  const settingsRef = useRef({
+    backgroundId,
+    mirror,
+    segStatus,
+    cutoutParams,
+  });
+  settingsRef.current = { backgroundId, mirror, segStatus, cutoutParams };
 
   const grabFrame = useCallback(() => {
     const video = videoRef.current;
@@ -59,7 +69,7 @@ export function SoloBooth() {
     if (video.videoWidth > 0) {
       const mask =
         settingsRef.current.segStatus === "ready"
-          ? segmentVideo(video)
+          ? segmentVideo(video, settingsRef.current.cutoutParams)
           : null;
       person = {
         source: video,
@@ -132,7 +142,7 @@ export function SoloBooth() {
         const h = Math.round(w / (CAPTURE_WIDTH / CAPTURE_HEIGHT));
         const mask =
           settingsRef.current.segStatus === "ready"
-            ? segmentVideo(video)
+            ? segmentVideo(video, settingsRef.current.cutoutParams)
             : null;
 
         if (settingsRef.current.segStatus === "ready" && mask) {
@@ -264,6 +274,10 @@ export function SoloBooth() {
         Phase: {phase}
         {shots.length > 0 ? ` · ${shots.length}/${SHOT_COUNT}` : ""}
       </p>
+
+      {segStatus === "ready" && (
+        <CutoutTuning params={cutoutParams} onChange={setCutoutParams} />
+      )}
 
       <BoothControls
         mode={mode}

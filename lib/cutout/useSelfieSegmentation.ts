@@ -1,34 +1,75 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DEFAULT_CUTOUT_PARAMS,
+  type CutoutParams,
+} from "@/lib/cutout/cutoutParams";
+import {
+  createMaskScratch,
+  processConfidenceMask,
+  type MaskScratch,
+} from "@/lib/cutout/processMask";
 
 export type SegmenterStatus = "loading" | "ready" | "failed";
+
+type MPMask = {
+  getAsUint8Array?: () => Uint8Array;
+  getAsFloat32Array?: () => Float32Array;
+  width: number;
+  height: number;
+  close?: () => void;
+};
 
 type ImageSegmenterLike = {
   segmentForVideo: (
     video: HTMLVideoElement,
     timestamp: number,
   ) => {
-    categoryMask?: {
-      getAsUint8Array?: () => Uint8Array;
-      getAsFloat32Array?: () => Float32Array;
-      width: number;
-      height: number;
-      close?: () => void;
-    } | null;
+    confidenceMasks?: MPMask[] | null;
+    categoryMask?: MPMask | null;
   };
   close?: () => void;
 };
 
+function scoresFromConfidence(mask: MPMask, w: number, h: number): Float32Array | null {
+  const f32 = mask.getAsFloat32Array?.();
+  if (f32 && f32.length >= w * h) {
+    return f32.length === w * h ? f32 : f32.subarray(0, w * h);
+  }
+  const u8 = mask.getAsUint8Array?.();
+  if (!u8 || u8.length < w * h) return null;
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = u8[i] / 255;
+  return out;
+}
+
+/** Category fallback: selfie model uses 0 = person. */
+function scoresFromCategory(mask: MPMask, w: number, h: number): Float32Array | null {
+  const u8 = mask.getAsUint8Array?.();
+  if (u8 && u8.length >= w * h) {
+    const out = new Float32Array(w * h);
+    for (let i = 0; i < out.length; i++) out[i] = u8[i] === 0 ? 1 : 0;
+    return out;
+  }
+  const f32 = mask.getAsFloat32Array?.();
+  if (!f32 || f32.length < w * h) return null;
+  const out = new Float32Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = f32[i] < 0.5 ? 1 : 0;
+  return out;
+}
+
 /**
  * MediaPipe selfie segmentation from local /public/mediapipe assets.
+ * Confidence masks + temporal/edge post-process for smoother cutouts.
  * Falls back to status "failed" so callers can capture raw camera.
  */
 export function useSelfieSegmentation() {
   const segmenterRef = useRef<ImageSegmenterLike | null>(null);
   const [status, setStatus] = useState<SegmenterStatus>("loading");
   const lastMaskRef = useRef<ImageData | null>(null);
-  const timestampRef = useRef(0);
+  const emaRef = useRef<Float32Array | null>(null);
+  const scratchRef = useRef<MaskScratch | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,26 +80,29 @@ export function useSelfieSegmentation() {
         const { ImageSegmenter, FilesetResolver } = vision;
 
         const wasm = await FilesetResolver.forVisionTasks("/mediapipe");
+        const options = {
+          baseOptions: {
+            modelAssetPath: "/mediapipe/selfie_segmenter.tflite",
+            delegate: "GPU" as const,
+          },
+          runningMode: "VIDEO" as const,
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+        };
+
         let segmenter: ImageSegmenterLike;
         try {
-          segmenter = (await ImageSegmenter.createFromOptions(wasm, {
-            baseOptions: {
-              modelAssetPath: "/mediapipe/selfie_segmenter.tflite",
-              delegate: "GPU",
-            },
-            runningMode: "VIDEO",
-            outputCategoryMask: true,
-            outputConfidenceMasks: false,
-          })) as unknown as ImageSegmenterLike;
+          segmenter = (await ImageSegmenter.createFromOptions(
+            wasm,
+            options,
+          )) as unknown as ImageSegmenterLike;
         } catch {
           segmenter = (await ImageSegmenter.createFromOptions(wasm, {
+            ...options,
             baseOptions: {
-              modelAssetPath: "/mediapipe/selfie_segmenter.tflite",
+              ...options.baseOptions,
               delegate: "CPU",
             },
-            runningMode: "VIDEO",
-            outputCategoryMask: true,
-            outputConfidenceMasks: false,
           })) as unknown as ImageSegmenterLike;
         }
 
@@ -67,6 +111,7 @@ export function useSelfieSegmentation() {
           return;
         }
         segmenterRef.current = segmenter;
+        scratchRef.current = createMaskScratch();
         setStatus("ready");
       } catch (err) {
         console.warn("Selfie segmentation unavailable; using raw camera.", err);
@@ -79,57 +124,60 @@ export function useSelfieSegmentation() {
       cancelled = true;
       segmenterRef.current?.close?.();
       segmenterRef.current = null;
+      scratchRef.current = null;
+      emaRef.current = null;
     };
   }, []);
 
   const segmentVideo = useCallback(
-    (video: HTMLVideoElement): ImageData | null => {
+    (
+      video: HTMLVideoElement,
+      params: CutoutParams = DEFAULT_CUTOUT_PARAMS,
+    ): ImageData | null => {
       const segmenter = segmenterRef.current;
-      if (!segmenter || status !== "ready") return null;
+      const scratch = scratchRef.current;
+      if (!segmenter || !scratch || status !== "ready") return null;
       if (video.readyState < 2 || video.videoWidth === 0) return null;
 
       try {
-        timestampRef.current += 1;
         const result = segmenter.segmentForVideo(video, performance.now());
-        const mask = result.categoryMask;
-        if (!mask) return null;
+        const conf = result.confidenceMasks?.[0] ?? null;
+        const cat = result.categoryMask ?? null;
 
-        const w = mask.width;
-        const h = mask.height;
-        const data = new ImageData(w, h);
+        let w = 0;
+        let h = 0;
+        let scores: Float32Array | null = null;
 
-        const u8 = mask.getAsUint8Array?.();
-        if (u8) {
-          for (let i = 0; i < u8.length; i++) {
-            // selfie_segmenter category mask: 0 = person, nonzero = background.
-            const v = u8[i];
-            const alpha = v === 0 ? 255 : 0;
-            const o = i * 4;
-            data.data[o] = alpha;
-            data.data[o + 1] = alpha;
-            data.data[o + 2] = alpha;
-            data.data[o + 3] = 255;
-          }
-        } else {
-          const f32 = mask.getAsFloat32Array?.();
-          if (!f32) {
-            mask.close?.();
-            return lastMaskRef.current;
-          }
-          for (let i = 0; i < f32.length; i++) {
-            // Category as float: low (~0) = person, high = background.
-            const alpha = f32[i] < 0.5 ? 255 : 0;
-            const o = i * 4;
-            data.data[o] = alpha;
-            data.data[o + 1] = alpha;
-            data.data[o + 2] = alpha;
-            data.data[o + 3] = 255;
-          }
+        if (conf) {
+          w = conf.width;
+          h = conf.height;
+          scores = scoresFromConfidence(conf, w, h);
+          conf.close?.();
+        }
+        if (!scores && cat) {
+          w = cat.width;
+          h = cat.height;
+          scores = scoresFromCategory(cat, w, h);
+          cat.close?.();
+        } else if (cat) {
+          cat.close?.();
         }
 
-        mask.close?.();
-        lastMaskRef.current = data;
-        return data;
+        if (!scores || w <= 0 || h <= 0) {
+          return lastMaskRef.current;
+        }
+
+        const { image, ema } = processConfidenceMask(
+          scores,
+          w,
+          h,
+          params,
+          emaRef.current,
+          scratch,
+        );
+        emaRef.current = ema;
+        lastMaskRef.current = image;
+        return image;
       } catch (err) {
         console.warn("segmentForVideo failed", err);
         return lastMaskRef.current;

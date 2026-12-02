@@ -6,10 +6,46 @@ export type PersonLayer = {
   source: CanvasImageSource;
   srcW: number;
   srcH: number;
-  /** Category mask ImageData (same size as source), or null for raw draw. */
+  /** Soft mask ImageData (R=G=B ≈ alpha), or null for raw draw. */
   mask: ImageData | null;
   mirror: boolean;
 };
+
+type ScratchPair = {
+  person: HTMLCanvasElement;
+  personCtx: CanvasRenderingContext2D;
+  mask: HTMLCanvasElement;
+  maskCtx: CanvasRenderingContext2D;
+  alpha: HTMLCanvasElement;
+  alphaCtx: CanvasRenderingContext2D;
+};
+
+const scratchPool: ScratchPair[] = [];
+
+function acquireScratch(dw: number, dh: number): ScratchPair {
+  let pair = scratchPool.pop();
+  if (!pair) {
+    const person = document.createElement("canvas");
+    const mask = document.createElement("canvas");
+    const alpha = document.createElement("canvas");
+    const personCtx = person.getContext("2d", { willReadFrequently: true });
+    const maskCtx = mask.getContext("2d");
+    const alphaCtx = alpha.getContext("2d", { willReadFrequently: true });
+    if (!personCtx || !maskCtx || !alphaCtx) {
+      throw new Error("2d context unavailable");
+    }
+    pair = { person, personCtx, mask, maskCtx, alpha, alphaCtx };
+  }
+  pair.person.width = dw;
+  pair.person.height = dh;
+  pair.alpha.width = dw;
+  pair.alpha.height = dh;
+  return pair;
+}
+
+function releaseScratch(pair: ScratchPair): void {
+  if (scratchPool.length < 4) scratchPool.push(pair);
+}
 
 function fillBackdrop(
   ctx: CanvasRenderingContext2D,
@@ -40,12 +76,11 @@ function drawPersonWithMask(
   dw: number,
   dh: number,
 ): void {
-  const off = document.createElement("canvas");
-  off.width = dw;
-  off.height = dh;
-  const octx = off.getContext("2d");
-  if (!octx) return;
+  const scratch = acquireScratch(dw, dh);
+  const { person: off, personCtx: octx, mask: maskCanvas, maskCtx: mctx, alpha: alphaCanvas, alphaCtx: actx } =
+    scratch;
 
+  octx.clearRect(0, 0, dw, dh);
   drawMirroredCover(
     octx,
     person.source,
@@ -57,19 +92,11 @@ function drawPersonWithMask(
   );
 
   if (person.mask) {
-    const maskCanvas = document.createElement("canvas");
     maskCanvas.width = person.mask.width;
     maskCanvas.height = person.mask.height;
-    const mctx = maskCanvas.getContext("2d");
-    if (!mctx) return;
     mctx.putImageData(person.mask, 0, 0);
 
-    // Apply mask into alpha of the person canvas (same cover crop + mirror).
-    const alphaCanvas = document.createElement("canvas");
-    alphaCanvas.width = dw;
-    alphaCanvas.height = dh;
-    const actx = alphaCanvas.getContext("2d");
-    if (!actx) return;
+    actx.clearRect(0, 0, dw, dh);
     drawMirroredCover(
       actx,
       maskCanvas,
@@ -82,13 +109,14 @@ function drawPersonWithMask(
     const personData = octx.getImageData(0, 0, dw, dh);
     const alphaData = actx.getImageData(0, 0, dw, dh);
     for (let i = 0; i < personData.data.length; i += 4) {
-      // Category mask: near-white = person. Use red channel as alpha.
+      // Soft mask: red channel is person alpha (0–255).
       personData.data[i + 3] = alphaData.data[i];
     }
     octx.putImageData(personData, 0, 0);
   }
 
   ctx.drawImage(off, dx, dy);
+  releaseScratch(scratch);
 }
 
 export function ensureBackdropImage(
